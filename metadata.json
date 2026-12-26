@@ -1,0 +1,6 @@
+{
+  "name": "D Laundry Express",
+  "description": "Laundry Management Information System (LMIS) for managing orders, tracking washing workflows, and providing real-time customer order tracking.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

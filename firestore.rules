@@ -1,0 +1,407 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Primitives & RBAC Helpers
+    // =========================================================================
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email is string;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'admin@laundry.com' ||
+        request.auth.token.email == 'asylumrozs@gmail.com'
+      );
+    }
+
+    function staffDocExists() {
+      return exists(/databases/$(database)/documents/staff/$(request.auth.uid));
+    }
+
+    function staffDoc() {
+      return get(/databases/$(database)/documents/staff/$(request.auth.uid)).data;
+    }
+
+    function isStaffAdmin() {
+      return isVerified() && staffDocExists() && staffDoc().role == 'admin' && staffDoc().active == true;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || isStaffAdmin();
+    }
+
+    function isWorker() {
+      return isVerified() && staffDocExists() && staffDoc().role == 'worker' && staffDoc().active == true;
+    }
+
+    function isStaff() {
+      return isAdmin() || isWorker();
+    }
+
+    function isValidOrderStatus(status) {
+      return status in ['received', 'washing', 'drying', 'ironing', 'ready', 'completed'];
+    }
+
+    function isValidNextStatus(prev, next) {
+      return (prev == 'received' && next == 'washing') ||
+             (prev == 'washing' && next == 'drying') ||
+             (prev == 'drying' && next == 'ironing') ||
+             (prev == 'ironing' && next == 'ready') ||
+             (prev == 'ready' && next == 'completed');
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints
+    // =========================================================================
+
+    function isValidStaffAccount(data) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'role', 'active', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['uid', 'name', 'email', 'role', 'active', 'phone', 'createdAt', 'updatedAt']) &&
+             isValidId(data.uid) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+             data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+             data.role in ['admin', 'worker'] &&
+             data.active is bool &&
+             (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidAccessRequest(data) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'requestedRole', 'status', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['uid', 'name', 'email', 'phone', 'requestedRole', 'status', 'createdAt', 'updatedAt']) &&
+             isValidId(data.uid) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+             data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+             (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
+             data.requestedRole in ['worker', 'admin'] &&
+             data.status in ['pending', 'approved', 'rejected'] &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidCustomer(data) {
+      return data.keys().hasAll(['id', 'name', 'phone', 'totalOrders', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'name', 'phone', 'address', 'notes', 'totalOrders', 'createdAt', 'updatedAt']) &&
+             isValidId(data.id) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+             data.phone is string && data.phone.size() >= 5 && data.phone.size() <= 30 &&
+             (!('address' in data) || (data.address is string && data.address.size() <= 250)) &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+             (data.totalOrders is int || data.totalOrders is float) && data.totalOrders >= 0 &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidService(data) {
+      return data.keys().hasAll(['id', 'name', 'category', 'unit', 'pricePerUnit', 'estimatedHours', 'active', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'name', 'category', 'unit', 'pricePerUnit', 'estimatedHours', 'description', 'active', 'createdAt', 'updatedAt']) &&
+             isValidId(data.id) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+             data.category in ['kiloan', 'satuan', 'express', 'khusus'] &&
+             data.unit in ['kg', 'pcs', 'm2'] &&
+             (data.pricePerUnit is int || data.pricePerUnit is float) && data.pricePerUnit >= 0 &&
+             (data.estimatedHours is int || data.estimatedHours is float) && data.estimatedHours >= 1 && data.estimatedHours <= 720 &&
+             (!('description' in data) || (data.description is string && data.description.size() <= 250)) &&
+             data.active is bool &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidWorkerProfile(data) {
+      return data.keys().hasAll(['id', 'name', 'phone', 'shift', 'active', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'name', 'phone', 'shift', 'station', 'active', 'linkedUid', 'createdAt', 'updatedAt']) &&
+             isValidId(data.id) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+             data.phone is string && data.phone.size() >= 5 && data.phone.size() <= 30 &&
+             data.shift in ['Pagi', 'Siang', 'Malam'] &&
+             (!('station' in data) || (data.station is string && data.station.size() <= 80)) &&
+             data.active is bool &&
+             (!('linkedUid' in data) || (data.linkedUid is string && data.linkedUid.size() <= 128)) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+               'id', 'orderNumber', 'trackingToken', 'customerName', 'customerPhone',
+               'items', 'itemsSummary', 'weightKg', 'serviceId', 'serviceName',
+               'totalPrice', 'paidAmount', 'remainingBalance', 'paymentMethod',
+               'estimatedCompletion', 'status', 'statusHistory', 'createdBy',
+               'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'orderNumber', 'trackingToken', 'customerId', 'customerName', 'customerPhone',
+               'items', 'itemsSummary', 'weightKg', 'serviceId', 'serviceName',
+               'totalPrice', 'paidAmount', 'remainingBalance', 'paymentMethod',
+               'estimatedCompletion', 'notes', 'status', 'statusHistory',
+               'lastWorkerId', 'lastWorkerName', 'createdBy', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 40 && data.orderNumber.matches('^[A-Z0-9\\-]+$') &&
+             isValidId(data.trackingToken) && data.trackingToken.size() >= 8 && data.trackingToken.size() <= 32 &&
+             (!('customerId' in data) || (data.customerId is string && data.customerId.size() <= 128)) &&
+             data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100 &&
+             data.customerPhone is string && data.customerPhone.size() >= 5 && data.customerPhone.size() <= 30 &&
+             data.items is list && data.items.size() >= 1 && data.items.size() <= 30 && data.items[0] is map &&
+             data.itemsSummary is string && data.itemsSummary.size() >= 1 && data.itemsSummary.size() <= 300 &&
+             (data.weightKg is int || data.weightKg is float) && data.weightKg >= 0 && data.weightKg <= 10000 &&
+             isValidId(data.serviceId) &&
+             data.serviceName is string && data.serviceName.size() >= 1 && data.serviceName.size() <= 100 &&
+             (data.totalPrice is int || data.totalPrice is float) && data.totalPrice >= 0 &&
+             (data.paidAmount is int || data.paidAmount is float) && data.paidAmount >= 0 && data.paidAmount <= data.totalPrice &&
+             (data.remainingBalance is int || data.remainingBalance is float) && data.remainingBalance >= 0 && data.remainingBalance <= data.totalPrice &&
+             data.paymentMethod in ['Tunai', 'Transfer', 'QRIS', 'Belum Bayar'] &&
+             data.estimatedCompletion is string && data.estimatedCompletion.size() >= 4 && data.estimatedCompletion.size() <= 60 &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+             isValidOrderStatus(data.status) &&
+             data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 15 && data.statusHistory[0] is map &&
+             (!('lastWorkerId' in data) || (data.lastWorkerId is string && data.lastWorkerId.size() <= 128)) &&
+             (!('lastWorkerName' in data) || (data.lastWorkerName is string && data.lastWorkerName.size() <= 100)) &&
+             isValidId(data.createdBy) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidPublicTracking(data) {
+      return data.keys().hasAll([
+               'trackingToken', 'orderNumber', 'serviceName', 'weightKg',
+               'itemsSummary', 'status', 'estimatedCompletion', 'totalPrice',
+               'paidAmount', 'remainingBalance', 'statusHistory', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'trackingToken', 'orderNumber', 'serviceName', 'weightKg',
+               'itemsSummary', 'status', 'estimatedCompletion', 'totalPrice',
+               'paidAmount', 'remainingBalance', 'statusHistory', 'updatedAt'
+             ]) &&
+             isValidId(data.trackingToken) && data.trackingToken.size() >= 8 && data.trackingToken.size() <= 32 &&
+             data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 40 && data.orderNumber.matches('^[A-Z0-9\\-]+$') &&
+             data.serviceName is string && data.serviceName.size() >= 1 && data.serviceName.size() <= 100 &&
+             (data.weightKg is int || data.weightKg is float) && data.weightKg >= 0 && data.weightKg <= 10000 &&
+             data.itemsSummary is string && data.itemsSummary.size() >= 1 && data.itemsSummary.size() <= 300 &&
+             isValidOrderStatus(data.status) &&
+             data.estimatedCompletion is string && data.estimatedCompletion.size() >= 4 && data.estimatedCompletion.size() <= 60 &&
+             (data.totalPrice is int || data.totalPrice is float) && data.totalPrice >= 0 &&
+             (data.paidAmount is int || data.paidAmount is float) && data.paidAmount >= 0 && data.paidAmount <= data.totalPrice &&
+             (data.remainingBalance is int || data.remainingBalance is float) && data.remainingBalance >= 0 && data.remainingBalance <= data.totalPrice &&
+             data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 15 && data.statusHistory[0] is map &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidPublicFeed(data) {
+      return data.keys().hasAll([
+               'orderId', 'orderNumber', 'serviceName', 'weightKg',
+               'status', 'estimatedCompletion', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'orderId', 'orderNumber', 'customerDisplayName', 'serviceName', 'weightKg',
+               'status', 'estimatedCompletion', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.orderId) &&
+             data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 40 && data.orderNumber.matches('^[A-Z0-9\\-]+$') &&
+             (!('customerDisplayName' in data) || (data.customerDisplayName is string && data.customerDisplayName.size() >= 1 && data.customerDisplayName.size() <= 40)) &&
+             data.serviceName is string && data.serviceName.size() >= 1 && data.serviceName.size() <= 100 &&
+             (data.weightKg is int || data.weightKg is float) && data.weightKg >= 0 && data.weightKg <= 10000 &&
+             isValidOrderStatus(data.status) &&
+             data.estimatedCompletion is string && data.estimatedCompletion.size() >= 4 && data.estimatedCompletion.size() <= 60 &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    match /staff/{uid} {
+      allow get: if isValidId(uid) && (isAdmin() || (isVerified() && request.auth.uid == uid));
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(uid) && isValidStaffAccount(incoming()) &&
+                       isAdmin() &&
+                       incoming().uid == uid &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(uid) && isValidStaffAccount(incoming()) &&
+                       isAdmin() &&
+                       incoming().uid == existing().uid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time;
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    match /accessRequests/{uid} {
+      allow get: if isValidId(uid) && (isAdmin() || (isVerified() && request.auth.uid == uid));
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(uid) && isValidAccessRequest(incoming()) &&
+                       uid == request.auth.uid &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().status == 'pending' &&
+                       incoming().requestedRole == 'worker' &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(uid) && isValidAccessRequest(incoming()) &&
+                       isAdmin() &&
+                       incoming().uid == existing().uid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time;
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    match /customers/{customerId} {
+      allow get: if isValidId(customerId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(customerId) && isValidCustomer(incoming()) &&
+                       isAdmin() &&
+                       incoming().id == customerId &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(customerId) && isValidCustomer(incoming()) &&
+                       isAdmin() &&
+                       incoming().id == existing().id &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time;
+      allow delete: if isValidId(customerId) && isAdmin();
+    }
+
+    match /services/{serviceId} {
+      allow get: if isValidId(serviceId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isVerified() && isValidId(serviceId) && isValidService(incoming()) &&
+                       isAdmin() &&
+                       incoming().id == serviceId &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(serviceId) && isValidService(incoming()) &&
+                       isAdmin() &&
+                       incoming().id == existing().id &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time;
+      allow delete: if isValidId(serviceId) && isAdmin();
+    }
+
+    match /workers/{workerId} {
+      allow get: if isValidId(workerId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(workerId) && isValidWorkerProfile(incoming()) &&
+                       isAdmin() &&
+                       incoming().id == workerId &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(workerId) && isValidWorkerProfile(incoming()) &&
+                       isAdmin() &&
+                       incoming().id == existing().id &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time;
+      allow delete: if isValidId(workerId) && isAdmin();
+    }
+
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && isStaff();
+      allow list: if isStaff();
+      allow create: if isVerified() && isValidId(orderId) && isValidOrder(incoming()) &&
+                       isAdmin() &&
+                       incoming().id == orderId &&
+                       incoming().createdBy == request.auth.uid &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(orderId) && isValidOrder(incoming()) && (
+                       (
+                         isAdmin() &&
+                         incoming().id == existing().id &&
+                         incoming().orderNumber == existing().orderNumber &&
+                         incoming().trackingToken == existing().trackingToken &&
+                         incoming().createdBy == existing().createdBy &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt == request.time
+                       ) ||
+                       (
+                         isWorker() &&
+                         existing().status != 'completed' &&
+                         isValidNextStatus(existing().status, incoming().status) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'statusHistory', 'updatedAt', 'lastWorkerId', 'lastWorkerName']) &&
+                         incoming().statusHistory.size() == existing().statusHistory.size() + 1 &&
+                         incoming().lastWorkerId == request.auth.uid &&
+                         incoming().updatedAt == request.time
+                       )
+                     );
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    match /publicTracking/{trackingToken} {
+      allow get: if isValidId(trackingToken);
+      allow list: if false;
+      allow create: if isVerified() && isValidId(trackingToken) && isValidPublicTracking(incoming()) &&
+                       isAdmin() &&
+                       incoming().trackingToken == trackingToken &&
+                       incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(trackingToken) && isValidPublicTracking(incoming()) && (
+                       (
+                         isAdmin() &&
+                         incoming().trackingToken == existing().trackingToken &&
+                         incoming().orderNumber == existing().orderNumber &&
+                         incoming().updatedAt == request.time
+                       ) ||
+                       (
+                         isWorker() &&
+                         existing().status != 'completed' &&
+                         isValidNextStatus(existing().status, incoming().status) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'statusHistory', 'updatedAt']) &&
+                         incoming().statusHistory.size() == existing().statusHistory.size() + 1 &&
+                         incoming().updatedAt == request.time
+                       )
+                     );
+      allow delete: if isValidId(trackingToken) && isAdmin();
+    }
+
+    match /publicFeed/{orderId} {
+      allow get: if isValidId(orderId);
+      allow list: if resource.data.updatedAt >= timestamp.date(2020, 1, 1);
+      allow create: if isVerified() && isValidId(orderId) && isValidPublicFeed(incoming()) &&
+                       isAdmin() &&
+                       incoming().orderId == orderId &&
+                       incoming().createdAt == request.time &&
+                       incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(orderId) && isValidPublicFeed(incoming()) && (
+                       (
+                         isAdmin() &&
+                         incoming().orderId == existing().orderId &&
+                         incoming().orderNumber == existing().orderNumber &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt == request.time
+                       ) ||
+                       (
+                         isWorker() &&
+                         existing().status != 'completed' &&
+                         isValidNextStatus(existing().status, incoming().status) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                         incoming().updatedAt == request.time
+                       )
+                     );
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+  }
+}
